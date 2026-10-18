@@ -1,8 +1,12 @@
 <?php
-/* [CC-WALLET-V2-008]
-Prevent permanently rejected hourly reports from blocking proxy telemetry.
-Base: - Derived from CC-WALLET-V2-007
+/* [CC-WALLET_ROT-SUPPORT-201]
+Record an optional validated ROT software version during dynamic registration.
+Base: - Derived from CC-WALLET_ROT-SUPPORT-147 / CC-WALLET-V2-008
 Changes:
+- [CC-WALLET_ROT-SUPPORT-201] Accept and store a bounded rotVersion supplied by new ROT releases
+- Preserve compatibility with existing registrations and ROTs that omit rotVersion
+- [CC-WALLET_ROT-SUPPORT-147] Distinguish ROT-ID/IP conflicts, capacity limits and per-IP limits in registration responses
+- Preserve REGISTRATION_LIMIT, HTTP 429, admission decisions and failure/cooldown handling
 - [CC-WALLET-V2-008] Acknowledge and discard self-consistent hourly reports that cannot be retained
 - Keep transient bootstrap storage failures retryable and preserve bounded rejection evidence
 - Allow existing proxies to clear blocked queues without requiring a proxy-side upgrade
@@ -956,11 +960,16 @@ function safeNickname($value) {
     return is_string($value) && preg_match('/^[A-Za-z0-9._-]{1,32}$/',$value)?$value:false;
 }
 
+function safeRotVersion($value) {
+    return is_string($value) && preg_match('/^[A-Za-z0-9][A-Za-z0-9._+-]{0,31}$/',$value)?$value:false;
+}
+
 function validStoredRotRecord($record,$coin,$rotId) {
     $states=['CANDIDATE','READY','LEADING','RECOVERING','QUARANTINED','ENDED'];
     return is_array($record) &&
         isset($record['protocol'],$record['coin'],$record['rotId'],$record['nickname'],$record['host'],$record['port'],$record['authToken'],$record['registrationVersion'],$record['status']) &&
         $record['protocol']===1 && $record['coin']===$coin && $record['rotId']===$rotId && safeRotId($rotId)!==false && safeNickname($record['nickname'])!==false &&
+        (!array_key_exists('rotVersion',$record) || safeRotVersion($record['rotVersion'])!==false) &&
         is_string($record['host']) && filter_var($record['host'],FILTER_VALIDATE_IP)!==false && is_int($record['port']) && $record['port']>=1 && $record['port']<=65535 &&
         is_string($record['authToken']) && preg_match('/^[0-9a-f]{64}$/',$record['authToken']) && is_string($record['registrationVersion']) && preg_match('/^[0-9a-f]{64}$/',$record['registrationVersion']) &&
         is_string($record['status']) && in_array($record['status'],$states,true);
@@ -1069,8 +1078,9 @@ function runRotRegisterOperation(array $input) {
     $coin=canonicalCoin(isset($input['coin'])?$input['coin']:null);
     $rotId=safeRotId(isset($input['rotId'])?$input['rotId']:null);
     $nickname=safeNickname(isset($input['nickname'])?$input['nickname']:null);
+    $rotVersion=array_key_exists('rotVersion',$input)?safeRotVersion($input['rotVersion']):'';
     $port=isset($input['port'])?$input['port']:null;
-    if ($coin===false || $rotId===false || $nickname===false || !is_int($port) || $port<1 || $port>65535 || $sourceIp===false || !isset($input['protocol']) || $input['protocol']!==1) {
+    if ($coin===false || $rotId===false || $nickname===false || $rotVersion===false || !is_int($port) || $port<1 || $port>65535 || $sourceIp===false || !isset($input['protocol']) || $input['protocol']!==1) {
         recordIpFailure($sourceIp);
         sendJson(['ok'=>false,'error'=>'INVALID_REGISTRATION'],400);
         return;
@@ -1083,7 +1093,7 @@ function runRotRegisterOperation(array $input) {
     }
     $legacy=legacyRotMatch($coin,$sourceIp,$port);
     $error='';
-    $result=changeAdmissionRegistry($coin,function(&$registry) use ($coin,$rotId,$nickname,$port,$sourceIp,$authToken,$registrationVersion,$legacy,$gateway) {
+    $result=changeAdmissionRegistry($coin,function(&$registry) use ($coin,$rotId,$nickname,$rotVersion,$port,$sourceIp,$authToken,$registrationVersion,$legacy,$gateway) {
         $now=time();
         $cooldown=ipCooldown($registry,$sourceIp,$now);
         if ($cooldown>0) {
@@ -1092,7 +1102,7 @@ function runRotRegisterOperation(array $input) {
         $key=registryKey($coin,$rotId);
         $previous=isset($registry['rots'][$key]) && is_array($registry['rots'][$key])?$registry['rots'][$key]:[];
         if (isset($previous['status'],$previous['host']) && $previous['status']!=='ENDED' && $previous['host']!==$sourceIp) {
-            return ['abuse'=>true];
+            return ['abuse'=>true,'reason'=>'ROT_ID_IP_CONFLICT'];
         }
         $activeTotal=0;
         $activeForIp=0;
@@ -1104,10 +1114,15 @@ function runRotRegisterOperation(array $input) {
         $isExisting=isset($registry['rots'][$key]);
         $withinPrimaryReserve=$gateway['primaryCoin']!==false && $gateway['primaryCoin']!=='' && $coin===$gateway['primaryCoin'] && $activeTotal<$gateway['maxActiveRegistrations']+$gateway['primaryReserve'];
         $withinGeneralCapacity=$activeTotal<$gateway['maxActiveRegistrations'];
-        if (!$isExisting && ((!$withinGeneralCapacity && !$withinPrimaryReserve) || $activeForIp>=$gateway['maxActiveRegistrationsPerIp'])) {
-            return ['abuse'=>true];
+        if (!$isExisting) {
+            if (!$withinGeneralCapacity && !$withinPrimaryReserve) {
+                return ['abuse'=>true,'reason'=>'CAPACITY_REACHED'];
+            }
+            if ($activeForIp>=$gateway['maxActiveRegistrationsPerIp']) {
+                return ['abuse'=>true,'reason'=>'IP_LIMIT_REACHED'];
+            }
         }
-        $registry['rots'][$key]=[
+        $record=[
             'protocol'=>1,
             'coin'=>$coin,
             'rotId'=>$rotId,
@@ -1135,6 +1150,8 @@ function runRotRegisterOperation(array $input) {
             'nextMessageSequence'=>isset($previous['nextMessageSequence'])?(int)$previous['nextMessageSequence']:1,
             'ackSequence'=>isset($previous['ackSequence'])?(int)$previous['ackSequence']:0
         ];
+        if ($rotVersion!=='') {$record['rotVersion']=$rotVersion;}
+        $registry['rots'][$key]=$record;
         clearIpFailure($registry,$sourceIp);
         return ['record'=>$registry['rots'][$key]];
     },$error);
@@ -1148,7 +1165,7 @@ function runRotRegisterOperation(array $input) {
     }
     if (isset($result['abuse'])) {
         recordIpFailure($sourceIp);
-        sendJson(['ok'=>false,'error'=>'REGISTRATION_LIMIT'],429);
+        sendJson(['ok'=>false,'error'=>'REGISTRATION_LIMIT','reason'=>$result['reason']],429);
         return;
     }
     $record=$result['record'];
