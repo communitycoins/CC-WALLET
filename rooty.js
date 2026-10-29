@@ -1,7 +1,14 @@
-/* [CC-WALLET-V2-007]
-Promote validated PAK support for Community Coins Wallet 1.1.
-Base: - Derived from CC-WALLET-V2-006
+/* [CC-WALLET_ROT-SUPPORT-001]
+Repair mnemonic recovery across every coin and add bounded wallet support diagnostics.
+Base: - Derived from CC-WALLET-V2-007
 Changes:
+- [CC-WALLET_ROT-SUPPORT-001] Scan indices 0..50 once for every coin after mnemonic-only recovery
+- Persist recovery until every coin has matching state/history checkpoints and reconstruct evidenced Receive rotation
+- Add hidden rescanWalletCoin(coin,apply) balance audit and explicit repair modes for older recovered wallets
+- Add detailed history CSV export with negative BALANCE and CALCULATED_FEE reconciliation rows
+- Keep transient history outside reconciliation and make the complete signed amount column sum to zero
+- Reconstruct the minimum evidenced Receive rotation and confirmed history only when repair is necessary
+- Add a small CSV export button while the history drawer is open
 - [CC-WALLET-V2-007] Make PAK a normal operational wallet coin without a test query
 - [CC-WALLET-V2-006] Use coin-specific precision and canonical Receive amounts
 - Make broadcast warnings coin-neutral and require explicit calculator-dialog actions
@@ -960,6 +967,7 @@ var walletSwitching=false
 var walletResetting=false
 var walletRestoring=false
 var walletUnlocking=false
+var walletRescanning=false
 var tabWalletContext=null
 var walletSessionDisabled=false
 var walletContextAlerted=false
@@ -999,6 +1007,7 @@ const confirmedOutpointWatchStorageKey="confirmedOutpointWatch"
 const walletSpendLockStorageKey="walletSpendLock"
 const expertModeStorageKey="expertMode"
 const receiveAddressStorageKey="receiveAddressState"
+const mnemonicRecoveryStorageKey="mnemonicRecovery"
 const confirmedBalanceCacheStorageKey="confirmedBalanceCache"
 const mnemonicPassphraseStorageKey="bip39Passphrase"
 const walletStorageIdStorageKey="walletStorageId"
@@ -1633,6 +1642,197 @@ async function resynchronizeLockedWallet(lock){
     scheduleStateExpiry(coin)
   }
   return Object.freeze({coin:coin,snapshot:snapshot,history:history})
+}
+function readReceiveAddressState(coin=stateCoin){
+  var raw=localStorage.getItem(receiveAddressKey(coin))
+  if (raw!=null){
+    try{
+      var state=JSON.parse(raw)
+      if (isReceiveAddressState(state,coin)){return state}
+    }catch(error){}
+  }
+  return createReceiveAddressState(undefined,coin)
+}
+function rescanSignedAmount(valueSats,coin=stateCoin){
+  if (!Number.isSafeInteger(valueSats)){return null}
+  if (valueSats===0){return "0"}
+  return (valueSats>0?"+":"\u2212")+formatSats(Math.abs(valueSats),coin)
+}
+function rescanHighestActiveIndex(snapshot){
+  var highest=-1
+  snapshot.addresses.forEach(function(addressState,index){
+    if (addressState.lastChangeHeight!==null){highest=index}
+  })
+  return highest
+}
+function reconstructReceiveAddressState(current,snapshot,coin=stateCoin){
+  var service=getStateService(coin)
+  var highest=rescanHighestActiveIndex(snapshot)
+  var evidencedHorizon=service.initialReceiveCount
+  if (highest>service.initialReceiveCount){
+    evidencedHorizon=Math.ceil(highest/service.receiveBatchSize)*service.receiveBatchSize
+  }
+  evidencedHorizon=Math.min(service.maximumReceiveIndex,evidencedHorizon)
+  var horizon=Math.max(current.horizon,evidencedHorizon)
+  var reused=new Set(current.reused)
+  for (var index=service.receiveIndex;index<=highest;index++){reused.add(index)}
+  var state={
+    version:1,
+    horizon:horizon,
+    reusePhase:current.reusePhase,
+    reused:Array.from(reused).filter(function(index){return index<=horizon}).sort(function(left,right){return left-right}),
+    lastIndex:current.lastIndex
+  }
+  if ((highest>=service.receiveIndex)&&(highest>current.horizon)){state.lastIndex=highest}
+  if (!isReceiveAddressState(state,coin)){throw new Error("Unable to reconstruct Receive rotation")}
+  return state
+}
+async function comparableRescanState(mnemonicString,coin,currentHorizon,completeHorizon){
+  var currentAddresses=deriveWalletAddresses(mnemonicString,coin,currentHorizon)
+  var completeAddresses=currentHorizon===completeHorizon?currentAddresses:deriveWalletAddresses(mnemonicString,coin,completeHorizon)
+  var currentSnapshot=freezeStateSnapshot(await fetchState(currentAddresses,null,coin))
+  var completeSnapshot=currentAddresses===completeAddresses?currentSnapshot:freezeStateSnapshot(await fetchState(completeAddresses,null,coin))
+  if ((currentSnapshot.height!==completeSnapshot.height)||(currentSnapshot.blockHash!==completeSnapshot.blockHash)){
+    currentSnapshot=freezeStateSnapshot(await fetchState(currentAddresses,null,coin))
+  }
+  if ((currentSnapshot.height!==completeSnapshot.height)||(currentSnapshot.blockHash!==completeSnapshot.blockHash)){
+    throw new Error("Blockchain advanced during rescan; retry")
+  }
+  return {currentAddresses:currentAddresses,completeAddresses:completeAddresses,currentSnapshot:currentSnapshot,completeSnapshot:completeSnapshot}
+}
+async function rescanWalletCoin(coin=stateCoin,apply=false){
+  if (!assertWalletContext("wallet-rescan",false)){throw new Error("Wallet session unavailable")}
+  if (!operationalWalletCoins().includes(coin)){throw new Error("State service unavailable for "+coin)}
+  if (apply!==true&&apply!==false){throw new Error("Apply must be true or false")}
+  if (walletRescanning||walletUnlocking||walletRestoring||stateRequest!=null){throw new Error("Wallet operation in progress; retry the rescan")}
+  if (apply&&(isSendCommitmentActive()||pendingBroadcast!=null)){throw new Error("Finish the active payment before applying a rescan")}
+
+  var walletId=historyWalletId()
+  var mnemonicString=localStorage.getItem("bip39")
+  if ((walletId==="")||(typeof mnemonicString!=="string")||(!mnemonic.check(mnemonicString))){throw new Error("Active wallet unavailable")}
+  var service=getStateService(coin)
+  var currentState=readReceiveAddressState(coin)
+  walletRescanning=true
+  try{
+    var comparison=await comparableRescanState(mnemonicString,coin,currentState.horizon,service.maximumReceiveIndex)
+    assertWalletContext("wallet-rescan-response")
+    if ((historyWalletId()!==walletId)||(localStorage.getItem("bip39")!==mnemonicString)){throw new Error("Active wallet changed during rescan")}
+    var currentSnapshot=comparison.currentSnapshot
+    var completeSnapshot=comparison.completeSnapshot
+    var differenceSats=completeSnapshot.balanceSats-currentSnapshot.balanceSats
+    var highestActiveIndex=rescanHighestActiveIndex(completeSnapshot)
+    var report={
+      coin:service.responseCoin,
+      balanceError:differenceSats!==0,
+      currentHorizon:currentState.horizon,
+      completeHorizon:service.maximumReceiveIndex,
+      highestActiveIndex:highestActiveIndex,
+      currentBalance:formatSats(currentSnapshot.balanceSats,coin),
+      completeBalance:formatSats(completeSnapshot.balanceSats,coin),
+      difference:rescanSignedAmount(differenceSats,coin),
+      height:completeSnapshot.height,
+      repairedHorizon:null,
+      applied:false
+    }
+    if ((!apply)||(differenceSats===0)){return Object.freeze(report)}
+
+    var history=await fetchHistory(comparison.completeAddresses,coin)
+    assertWalletContext("wallet-rescan-history")
+    if ((historyWalletId()!==walletId)||(localStorage.getItem("bip39")!==mnemonicString)){throw new Error("Active wallet changed during rescan")}
+    if ((history.height!==completeSnapshot.height)||(history.blockHash!==completeSnapshot.blockHash)){
+      throw new Error("State and history changed during rescan; retry")
+    }
+    var recoveredState=reconstructReceiveAddressState(currentState,completeSnapshot,coin)
+    await replaceWalletCoinHistory(history,coin)
+    localStorage.setItem(receiveAddressKey(coin),JSON.stringify(recoveredState))
+    persistConfirmedOutpointWatch(completeSnapshot,coin)
+    var updatedAt=Date.now()
+    storeConfirmedBalanceCache(completeSnapshot,coin,updatedAt)
+    if (coin===stateCoin){
+      walletAddresses=comparison.completeAddresses
+      walletState={coin:coin,status:"ready",snapshot:completeSnapshot,error:null,updatedAt:updatedAt}
+      supportedCoins[coin].connections=1
+      updateBalanceDisplay(coin)
+      scheduleStateExpiry(coin)
+    }
+    await updateDb()
+    report.repairedHorizon=recoveredState.horizon
+    report.applied=true
+    console.info(service.responseCoin+" wallet balance repaired at height "+completeSnapshot.height)
+    return Object.freeze(report)
+  }finally{
+    walletRescanning=false
+    if (coin===stateCoin){scheduleStateRefresh()}
+  }
+}
+function mnemonicRecoveryPending(){
+  var raw=localStorage.getItem(mnemonicRecoveryStorageKey)
+  if (raw==null){return false}
+  try{
+    var state=JSON.parse(raw)
+    return (state!=null)&&(state.version===1)&&Number.isSafeInteger(state.createdAt)&&(state.createdAt>0)
+  }catch(error){return false}
+}
+async function fetchMnemonicRecoveryCoin(mnemonicString,coin){
+  var service=getStateService(coin)
+  var addresses=deriveWalletAddresses(mnemonicString,coin,service.maximumReceiveIndex)
+  for (var attempt=1;attempt<=3;attempt++){
+    var snapshot=freezeStateSnapshot(await fetchState(addresses,null,coin))
+    var history=await fetchHistory(addresses,coin)
+    if ((history.height===snapshot.height)&&(history.blockHash===snapshot.blockHash)){
+      return {addresses:addresses,snapshot:snapshot,history:history,attempts:attempt}
+    }
+  }
+  throw new Error(service.responseCoin+" recovery state changed during synchronization")
+}
+async function recoverMnemonicWallet(){
+  if (!mnemonicRecoveryPending()){return false}
+  if (!assertWalletContext("mnemonic-recovery-scan",false)){throw new Error("Wallet session unavailable")}
+  if (walletRescanning||walletUnlocking||walletRestoring||stateRequest!=null){throw new Error("Wallet operation in progress; retry recovery")}
+  var pending=localStorage.getItem(mnemonicRecoveryStorageKey)
+  var walletId=historyWalletId()
+  var mnemonicString=localStorage.getItem("bip39")
+  if ((walletId==="")||(typeof mnemonicString!=="string")||(!mnemonic.check(mnemonicString))){throw new Error("Recovered wallet unavailable")}
+  var reports=[]
+  walletRescanning=true
+  try{
+    for (const coin of operationalWalletCoins()){
+      var result=await fetchMnemonicRecoveryCoin(mnemonicString,coin)
+      assertWalletContext("mnemonic-recovery-response")
+      if ((historyWalletId()!==walletId)||(localStorage.getItem("bip39")!==mnemonicString)){throw new Error("Active wallet changed during recovery")}
+      var receiveState=reconstructReceiveAddressState(readReceiveAddressState(coin),result.snapshot,coin)
+      await replaceWalletCoinHistory(result.history,coin)
+      localStorage.setItem(receiveAddressKey(coin),JSON.stringify(receiveState))
+      persistConfirmedOutpointWatch(result.snapshot,coin)
+      var updatedAt=Date.now()
+      storeConfirmedBalanceCache(result.snapshot,coin,updatedAt)
+      if (coin===stateCoin){
+        walletAddresses=result.addresses
+        walletState={coin:coin,status:"ready",snapshot:result.snapshot,error:null,updatedAt:updatedAt}
+        supportedCoins[coin].connections=1
+        updateBalanceDisplay(coin)
+        scheduleStateExpiry(coin)
+      }
+      reports.push(Object.freeze({
+        coin:getStateService(coin).responseCoin,
+        balance:formatSats(result.snapshot.balanceSats,coin),
+        highestActiveIndex:rescanHighestActiveIndex(result.snapshot),
+        receiveHorizon:receiveState.horizon,
+        height:result.snapshot.height,
+        attempts:result.attempts
+      }))
+    }
+    localStorage.removeItem(mnemonicRecoveryStorageKey)
+    try{
+      await updateDb()
+    }catch(error){
+      localStorage.setItem(mnemonicRecoveryStorageKey,pending)
+      throw error
+    }
+    return Object.freeze(reports)
+  }finally{
+    walletRescanning=false
+  }
 }
 async function unlockWalletSpend(){
   if (!assertWalletContext("wallet-unlock",false)){return false}
@@ -3629,7 +3829,7 @@ async function restoreWalletMnemonic(mnemonicText,passphrase="",repeatedPassphra
     resetWalletState("mnemonic-restore")
     var restoredValues={language:language,bip39:mnemonicString}
     if (recovery.passphrase!==""){restoredValues[mnemonicPassphraseStorageKey]=recovery.passphrase}
-    restoredValues[receiveAddressKey(stateCoin)]=JSON.stringify(createReceiveAddressState(getStateService(stateCoin).maximumReceiveIndex,stateCoin))
+    restoredValues[mnemonicRecoveryStorageKey]=JSON.stringify({version:1,createdAt:Date.now()})
     resetActiveWalletStorage(restoredValues)
     sessionStorage.setItem("walletMnemonicRestore","1")
     location.reload()
@@ -4307,6 +4507,101 @@ function showHistoryReceipt(record){
   renderPaymentReceipt(receipt,true)
   return showPaymentReceiptQrOverlay()
 }
+function historyCsvCell(value){
+  return '"'+String(value==null?"":value).replace(/"/g,'""')+'"'
+}
+function historyCsvTime(value){
+  if ((!Number.isSafeInteger(value))||(value<=0)){return ""}
+  return new Date(value).toISOString()
+}
+function historyCsvAmount(valueSats,coin=stateCoin){
+  if (!Number.isSafeInteger(valueSats)){return ""}
+  return (valueSats<0?"-":"")+formatSats(Math.abs(valueSats),coin)
+}
+function historyCsvSummary(records,coin=stateCoin){
+  var confirmed=records.filter(function(record){return (record.TRANSIENT!==true)&&(record.STATUS==="CONFIRMED")})
+  var incomingSats=confirmed.filter(function(record){return record.DIRECTION==="IN"}).reduce(function(total,record){return total+record.AMOUNT_SATS},0)
+  var outgoingSats=confirmed.filter(function(record){return record.DIRECTION==="OUT"}).reduce(function(total,record){return total+record.AMOUNT_SATS},0)
+  var balance=balanceRecord(coin)
+  if ((!balance.known)||(!Number.isSafeInteger(incomingSats))||(!Number.isSafeInteger(outgoingSats))){return []}
+  var calculatedFeeSats=incomingSats-outgoingSats-balance.balanceSats
+  var balanceSats=-balance.balanceSats
+  var feeSats=-calculatedFeeSats
+  var sumSats=incomingSats-outgoingSats+balanceSats+feeSats
+  return [
+    {label:"BALANCE",valueSats:balanceSats},
+    {label:"CALCULATED_FEE",valueSats:feeSats},
+    {label:"SUM",valueSats:sumSats}
+  ]
+}
+async function exportHistoryCsv(){
+  if (!assertWalletContext("history-export",false)){return false}
+  var walletId=historyWalletId()
+  var selected=$$$("#comboSupported")
+  if ((walletId==="")||(selected==null)){return false}
+  var coin=selected.value
+  var records=await readHistoryRecords(walletId,coin,false)
+  if ((historyWalletId()!==walletId)||($$$("#comboSupported").value!==coin)){return false}
+  records.sort(function(left,right){return (right.BLOCK_TIME||right.SEEN_AT||0)-(left.BLOCK_TIME||left.SEEN_AT||0)})
+  var columns=["coin","direction","amount","amount_sats","transaction_id","vout","address","status","block_height","block_time","observed_time"]
+  var lines=[columns.map(historyCsvCell).join(",")]
+  records.forEach(function(record){
+    var signedSats=record.DIRECTION==="OUT"?-record.AMOUNT_SATS:record.AMOUNT_SATS
+    var signedAmount=historyCsvAmount(signedSats,coin)
+    lines.push([
+      record.COIN.toUpperCase(),record.DIRECTION,signedAmount,signedSats,record.TXID,record.VOUT,record.ADDRESS,
+      record.STATUS,record.BLOCK_HEIGHT,historyCsvTime(record.BLOCK_TIME),historyCsvTime(record.SEEN_AT)
+    ].map(historyCsvCell).join(","))
+  })
+  historyCsvSummary(records,coin).forEach(function(summary){
+    lines.push([
+      coin.toUpperCase(),summary.label,historyCsvAmount(summary.valueSats,coin),summary.valueSats,"","","",
+      "SUMMARY_CONFIRMED_HISTORY","","",""
+    ].map(historyCsvCell).join(","))
+  })
+  var stampValue=new Date().toISOString().replace(/[-:]/g,"").replace(/\.\d{3}Z$/,"Z")
+  var blob=new Blob(["\ufeff"+lines.join("\r\n")+"\r\n"],{type:"text/csv;charset=utf-8"})
+  var url=URL.createObjectURL(blob)
+  var link=document.createElement("a")
+  link.href=url
+  link.download="wallet-history-"+coin.toLowerCase()+"-"+stampValue+".csv"
+  document.body.appendChild(link)
+  link.click()
+  link.remove()
+  setTimeout(function(){URL.revokeObjectURL(url)},0)
+  return records.length
+}
+function ensureHistoryExportButton(){
+  var button=$$$("#idHistoryExport")
+  if (button!=null){return button}
+  var handle=$$$("#idHistoryHandle")
+  if ((handle==null)||(handle.parentElement==null)){return null}
+  var container=handle.parentElement
+  if (getComputedStyle(container).position==="static"){container.style.position="relative"}
+  button=document.createElement("button")
+  button.id="idHistoryExport"
+  button.type="button"
+  button.textContent="CSV"
+  button.title="Download detailed transaction history (CSV)"
+  button.setAttribute("aria-label","Download detailed transaction history as CSV")
+  button.style.cssText="position:absolute;right:8px;top:6px;z-index:3;padding:2px 7px;font-size:11px;line-height:18px"
+  button.hidden=true
+  button.addEventListener("pointerdown",function(event){event.stopPropagation()})
+  button.addEventListener("click",function(event){
+    event.preventDefault()
+    event.stopPropagation()
+    exportHistoryCsv().catch(function(error){console.error("Unable to export history:",error)})
+  })
+  container.appendChild(button)
+  return button
+}
+function updateHistoryExportButton(recordCount=null){
+  var button=ensureHistoryExportButton()
+  if (button==null){return false}
+  button.hidden=historyDrawerHeight<=0
+  if (Number.isSafeInteger(recordCount)){button.disabled=recordCount===0}
+  return !button.hidden
+}
 function renderHistory(){
   var walletId=historyWalletId()
   var list=$$$('#idHistoryList')
@@ -4342,6 +4637,7 @@ function renderHistory(){
       row.append(time,amount,address)
       list.append(row)
     })
+    updateHistoryExportButton(records.length)
     return records
   })
 }
@@ -4354,6 +4650,7 @@ function setHistoryDrawerHeight(height){
   if (historyDrawerHeight>0){historyLastOpenHeight=historyDrawerHeight}
   viewport.style.height=historyDrawerHeight+"px"
   handle.setAttribute("aria-expanded",historyDrawerHeight>0?"true":"false")
+  updateHistoryExportButton()
   return historyDrawerHeight
 }
 function peekHistoryDrawer(){if (historyDrawerHeight<historyPeekHeight){setHistoryDrawerHeight(historyPeekHeight)}}
@@ -4985,7 +5282,7 @@ async function refreshState(reason="manual",coin=stateCoin){
   if (operatorConfigurationBlocked){return false}
   if (!assertWalletContext("state-refresh",false)){return false}
   var service=getStateService(coin)
-  if (walletUnlocking){return false}
+  if (walletUnlocking||walletRescanning){return false}
   if (stateRequest!=null){return stateRequest}
   stateActivity.lastAttemptAt=Date.now()
   stateActivity.nextRefreshAt=null
@@ -7195,6 +7492,7 @@ async function cc(){
 
   var historyHandle=$$$('#idHistoryHandle')
   if (historyHandle!=null){
+    ensureHistoryExportButton()
     historyHandle.addEventListener("pointerdown",startHistoryDrag)
     historyHandle.addEventListener("pointermove",moveHistoryDrag)
     historyHandle.addEventListener("pointerup",endHistoryDrag)
@@ -7229,6 +7527,16 @@ async function cc(){
   helloWorld()
 
   await buildWalletView()
+  if (mnemonicRecoveryPending()){
+    console_log("Synchronizing recovered wallet across all coins...")
+    try{
+      await recoverMnemonicWallet()
+    }catch(error){
+      console.error("Unable to synchronize recovered wallet:",error)
+      alert(T("txtWalletSynchronizationFailed"))
+      return false
+    }
+  }
   markWalletBoot("wallet-view-ready")
   renderHistory()
   startStateActivity()
