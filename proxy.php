@@ -1,8 +1,15 @@
 <?php
-/* [CC-WALLET_ROT-SUPPORT-201]
-Record an optional validated ROT software version during dynamic registration.
-Base: - Derived from CC-WALLET_ROT-SUPPORT-147 / CC-WALLET-V2-008
+/* [CC-WALLET_ROT-SUPPORT-203]
+Verify an unknown proxy through its public proxyInfo response before recording it as a candidate.
+Base: - Derived from CC-WALLET_ROT-SUPPORT-202
 Changes:
+- [CC-WALLET_ROT-SUPPORT-203] Verify non-OK proxyHello senders with one bounded HTTPS proxyInfo request
+- Record verified routeableRots instead of the coverage claimed by an unapproved sender
+- Keep existing OK proxies on their unchanged direct update path
+- Leave final candidate approval to the bootstrap operator
+- [CC-WALLET_ROT-SUPPORT-202] Define one canonical sourceId matching this source header
+- Include sourceId in proxyInfo without changing protocol 1 or exposing private configuration
+- Preserve hourly Payments telemetry and all CC-WALLET_ROT-SUPPORT-201 behavior
 - [CC-WALLET_ROT-SUPPORT-201] Accept and store a bounded rotVersion supplied by new ROT releases
 - Preserve compatibility with existing registrations and ROTs that omit rotVersion
 - [CC-WALLET_ROT-SUPPORT-147] Distinguish ROT-ID/IP conflicts, capacity limits and per-IP limits in registration responses
@@ -20,6 +27,7 @@ Changes:
 */
 
 /* The configuration path itself remains fixed because it cannot be configured from inside that file. */
+define('CC_PROXY_SOURCE_ID','CC-WALLET_ROT-SUPPORT-203');
 define('CC_PROXY_DATA_DIR',dirname(__DIR__).'/CC-PROXY');
 define('CC_PROXY_ALLOW_HTTP_REGISTRATION',false);
 define('CC_PROXY_DIRECTORY_MAX',10);
@@ -1499,6 +1507,7 @@ function publicProxyInfo() {
         $registered[$coin]=registeredRotCount($coin);
     }
     return [
+        'sourceId'=>CC_PROXY_SOURCE_ID,
         'proxyId'=>$gateway['proxyId'],
         'proxyUrl'=>$gateway['publicUrl'],
         'walletOrigin'=>$gateway['origin'],
@@ -1640,7 +1649,6 @@ function readProxyDirectory($path,$missing,&$error) {
     $migrated=false;
     $directory=normalizedProxyDirectory($value,$migrated);
     if ($directory===false) {$error='PROXY_DIRECTORY_CORRUPT';return false;}
-    if ($migrated) {$directory=importLegacyProxyCandidates($directory,$migrated);}
     if ($migrated && !atomicWriteJson($path,$directory,$error)) {return false;}
     return $directory;
 }
@@ -1712,12 +1720,35 @@ function postJsonDocument($url,array $body,&$error,$timeout=5,&$traffic=null) {
     return $decoded;
 }
 
+function verifiedCandidateCounts($url,&$error) {
+    $proxyId=proxyIdFromDirectoryUrl($url);
+    $info=postJsonDocument($url,['operation'=>'proxyInfo','protocol'=>1],$error,3);
+    if ($info===false) {$error='CANDIDATE_PROXY_INFO_UNAVAILABLE';return false;}
+    $infoId=isset($info['proxyId']) && is_string($info['proxyId'])?strtolower($info['proxyId']):'';
+    $infoUrl=isset($info['proxyUrl'])?normalizeDirectoryProxyUrl($info['proxyUrl']):false;
+    if (!isset($info['ok'],$info['protocol']) || $info['ok']!==true || $info['protocol']!==1 || $proxyId===false || !hash_equals($proxyId,$infoId) || $infoUrl===false || !hash_equals($url,$infoUrl)) {$error='CANDIDATE_PROXY_INFO_INVALID';return false;}
+    if (!isset($info['acceptedCoins'],$info['routeableRots']) || !configurationList($info['acceptedCoins'])) {$error='CANDIDATE_PROXY_INFO_INVALID';return false;}
+    $accepted=[];
+    foreach ($info['acceptedCoins'] as $coin) {
+        $coin=configurationTicker($coin);
+        if ($coin===false || isset($accepted[$coin])) {$error='CANDIDATE_PROXY_INFO_INVALID';return false;}
+        $accepted[$coin]=true;
+    }
+    ksort($accepted,SORT_STRING);
+    $counts=normalizeDirectoryCounts($info['routeableRots']);
+    if ($counts===false || array_keys($counts)!==array_keys($accepted)) {$error='CANDIDATE_PROXY_INFO_INVALID';return false;}
+    return $counts;
+}
+
 function updateBootstrapDirectory(array $input,&$error) {
     global $gateway;
 
+    $error='';
     $url=isset($input['proxyUrl'])?normalizeDirectoryProxyUrl($input['proxyUrl']):false;
     $counts=isset($input['registeredRots'])?normalizeDirectoryCounts($input['registeredRots']):false;
     if ($url===false || $counts===false) {$error='INVALID_PROXY_HELLO';return false;}
+
+    /* Approved proxies retain the original direct update path. */
     $lock=openStorageLock($gateway['proxyDirectoryLock'],LOCK_EX,$error);
     if ($lock===false) {return false;}
     try {
@@ -1725,23 +1756,41 @@ function updateBootstrapDirectory(array $input,&$error) {
         if ($directory===false) {return false;}
         $ownCounts=directoryRotCounts();
         $directory['proxies'][$gateway['publicUrl']]=['status'=>'OK','registeredRots'=>$ownCounts];
-        if (isset($directory['proxies'][$url])) {
-            $status=$directory['proxies'][$url]['status'];
-            if ($status==='OK') {
-                $directory['proxies'][$url]['registeredRots']=$counts;
-            } elseif ($status==='PROSPECT') {
-                $okCount=0;
-                foreach ($directory['proxies'] as $entry) {if ($entry['status']==='OK') {$okCount++;}}
-                if ($okCount>=$gateway['directoryMax']) {$error='PROXY_DIRECTORY_FULL';return false;}
-                $directory['proxies'][$url]=['status'=>'OK','registeredRots'=>$counts];
-            } else {
-                $directory['proxies'][$url]['registeredRots']=$counts;
-            }
+        $status=isset($directory['proxies'][$url])?$directory['proxies'][$url]['status']:'UNKNOWN';
+        if ($status==='OK') {
+            $directory['proxies'][$url]['registeredRots']=$counts;
+            ksort($directory['proxies'],SORT_STRING);
+            if (!atomicWriteJson($gateway['proxyDirectoryFile'],$directory,$error)) {return false;}
+            noteDirectoryReportSuccess($ownCounts);
+            return $directory;
+        }
+    } finally {
+        closeStorageLock($lock);
+    }
+
+    $verifiedCounts=verifiedCandidateCounts($url,$error);
+    if ($verifiedCounts===false) {return false;}
+
+    $lock=openStorageLock($gateway['proxyDirectoryLock'],LOCK_EX,$error);
+    if ($lock===false) {return false;}
+    try {
+        $directory=readProxyDirectory($gateway['proxyDirectoryFile'],newProxyDirectory(),$error);
+        if ($directory===false) {return false;}
+        $ownCounts=directoryRotCounts();
+        $directory['proxies'][$gateway['publicUrl']]=['status'=>'OK','registeredRots'=>$ownCounts];
+        $status=isset($directory['proxies'][$url])?$directory['proxies'][$url]['status']:'UNKNOWN';
+        if ($status==='PROSPECT') {
+            $okCount=0;
+            foreach ($directory['proxies'] as $entry) {if ($entry['status']==='OK') {$okCount++;}}
+            if ($okCount>=$gateway['directoryMax']) {$error='PROXY_DIRECTORY_FULL';return false;}
+            $directory['proxies'][$url]=['status'=>'OK','registeredRots'=>$verifiedCounts];
+        } elseif ($status==='OK' || $status==='CANDIDATE') {
+            $directory['proxies'][$url]['registeredRots']=$verifiedCounts;
         } else {
             $pendingCount=0;
             foreach ($directory['proxies'] as $entry) {if ($entry['status']!=='OK') {$pendingCount++;}}
             if ($pendingCount>=$gateway['directoryPendingMax']) {$error='PROXY_DIRECTORY_PENDING_FULL';return false;}
-            $directory['proxies'][$url]=['status'=>'CANDIDATE','registeredRots'=>$counts];
+            $directory['proxies'][$url]=['status'=>'CANDIDATE','registeredRots'=>$verifiedCounts];
         }
         ksort($directory['proxies'],SORT_STRING);
         if (!atomicWriteJson($gateway['proxyDirectoryFile'],$directory,$error)) {return false;}
