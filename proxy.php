@@ -49,7 +49,8 @@ $coinProtocols=[
     'AUR'=>['p2pkhVersion'=>23,'anchorHeight'=>5830000,'anchorHash'=>'dcbf0168d678c0ec57d834475920d4e19cc99d68e7fa5148fb692570a549b090'],
     'CDN'=>['p2pkhVersion'=>28,'bech32Hrp'=>'cdn','anchorHeight'=>600000,'anchorHash'=>'26e6c26b9a5eed6e85867dfd48cf6a6f276686dd40d91bdc07f5056103011b31'],
     'DEM'=>['p2pkhVersion'=>53,'anchorHeight'=>1390000,'anchorHash'=>'000000000000032ea2e46fcd5b6f99773cfd1f104a9203eedc195f3820526cfe'],
-    'PAK'=>['p2pkhVersion'=>55,'anchorHeight'=>1000000,'anchorHash'=>'c80d12187a4a7b241b9fc4bd3a0f03f98a2ad5fc70a7efcd57d88bf1d1027eb3']
+    'PAK'=>['p2pkhVersion'=>55,'anchorHeight'=>1000000,'anchorHash'=>'c80d12187a4a7b241b9fc4bd3a0f03f98a2ad5fc70a7efcd57d88bf1d1027eb3'],
+    'MAZA'=>['p2pkhVersion'=>50,'anchorHeight'=>3062000,'anchorHash'=>'000000000000001154f57afb2adc3ac2db71cf43a27fbf53060946be273be751']
 ];
 
 function configurationList($value) {
